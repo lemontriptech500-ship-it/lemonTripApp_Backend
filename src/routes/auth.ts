@@ -325,14 +325,13 @@ router.post('/google', async (request, response, next) => {
     const identity = await verifyGoogleIdToken(parsed.data.idToken);
     // Google login requires a previously linked Google identity. Email equality
     // alone never authorizes login or links a password account to Google.
-    let user = (await query<UserRow>(
-      'SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE google_id = $1 LIMIT 1',
-      [identity.providerUserId],
-    )).rows[0];
-    const emailOwner = (await query<UserRow>(
-      'SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE lower(email) = $1 LIMIT 1',
-      [identity.email],
-    )).rows[0];
+    // Independent lookups: run them together instead of one after the other.
+    const [byGoogleId, byEmail] = await Promise.all([
+      query<UserRow>('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE google_id = $1 LIMIT 1', [identity.providerUserId]),
+      query<UserRow>('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE lower(email) = $1 LIMIT 1', [identity.email]),
+    ]);
+    let user = byGoogleId.rows[0];
+    const emailOwner = byEmail.rows[0];
 
     if (parsed.data.mode === 'signup') {
       if (user || emailOwner) {

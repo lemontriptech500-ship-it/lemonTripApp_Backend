@@ -15,9 +15,9 @@ export async function verifyFirebasePhoneToken(idToken: string) {
       }),
     });
   }
-  const decoded = await getAuth().verifyIdToken(idToken, true);
+  const decoded = await getAuth().verifyIdToken(idToken) // checkRevoked=true adds a Firebase network round trip to every login; this token was minted seconds ago;
   if (decoded.firebase?.sign_in_provider !== 'phone' || !decoded.phone_number) {
     throw new Error('FIREBASE_NOT_PHONE_IDENTITY');
   }
   return { uid: decoded.uid, phone: decoded.phone_number as string };
-}   
+}

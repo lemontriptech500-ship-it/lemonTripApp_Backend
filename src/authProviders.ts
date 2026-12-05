@@ -4,6 +4,11 @@ import { env } from './config.js';
 
 const googleClient = new OAuth2Client();
 
+/** Downloads Google's public signing keys once at startup; later verifyIdToken calls use the cached copy. */
+export async function warmUpGoogle() {
+  try { await googleClient.getFederatedSignonCertsAsync(); } catch (error) { console.error('Google cert prefetch failed:', error instanceof Error ? error.message : error); }
+}
+
 export function normalizePhone(phone: string) {
   const parsed = parsePhoneNumberFromString(phone, env.DEFAULT_PHONE_REGION as never);
   if (!parsed?.isValid()) throw new Error('Enter a valid phone number including its country code.');
@@ -122,6 +127,3 @@ export async function verifyGoogleIdToken(idToken: string) {
     lastName: payload.family_name?.trim() || null,
   };
 }
-
-
-

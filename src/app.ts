@@ -5,6 +5,7 @@ import { env } from './config.js';
 import { authRouter } from './routes/auth.js';
 import { bookingCancelRouter } from './routes/bookingCancel.js';
 import { bookingsRouter } from './routes/bookings.js';
+import { bookingPaymentsRouter } from './routes/bookingPayments.js';
 import { supportRouter } from './routes/support.js';
 import { chatRouter } from './routes/chat.js';
 import { contentRouter } from './routes/content.js';
@@ -35,6 +36,7 @@ app.get('/health', (_request, response) => {
 app.use('/api/auth', authRouter);
 app.use('/api/auth', passwordResetRouter);
 app.use('/app', passwordResetLinkRouter);
+app.use('/api/bookings/payments', bookingPaymentsRouter);
 app.use('/api/bookings', bookingsRouter);
 app.use('/api/bookings', bookingCancelRouter);
 app.use('/api/chat', chatRouter);

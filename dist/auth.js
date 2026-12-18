@@ -21,7 +21,9 @@ export function hashOpaqueToken(token) {
 export async function createSession(user, platform, request) {
     const refreshToken = randomBytes(48).toString('base64url');
     const expiresAt = new Date(Date.now() + refreshTokenTtlMs);
-    const result = await query('INSERT INTO user_sessions (user_id, platform, refresh_token_hash, device_id, device_name, user_agent, ip_address, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id', [user.id, platform, hashOpaqueToken(refreshToken), request.get('x-device-id')?.slice(0, 200) ?? null, request.get('x-device-name')?.slice(0, 200) ?? null, request.get('user-agent')?.slice(0, 500) ?? null, request.ip || null, expiresAt]);
+    const result = await query(`INSERT INTO user_sessions (user_id, platform, refresh_token_hash, device_id, device_name, user_agent, ip_address, expires_at) SELECT id, $2, $3, $4, $5, $6, $7, $8 FROM users WHERE id = $1 AND account_status = 'active' RETURNING id`, [user.id, platform, hashOpaqueToken(refreshToken), request.get('x-device-id')?.slice(0, 200) ?? null, request.get('x-device-name')?.slice(0, 200) ?? null, request.get('user-agent')?.slice(0, 500) ?? null, request.ip || null, expiresAt]);
+    if (!result.rows[0])
+        return null;
     const sessionId = result.rows[0].id;
     const accessToken = jwt.sign({ sub: user.id, sid: sessionId, platform }, env.JWT_SECRET, { expiresIn: accessTokenTtlSeconds });
     return { accessToken, refreshToken, sessionId, expiresAt };
@@ -35,68 +37,58 @@ export function getBearerToken(request) {
     const header = request.header('authorization');
     return header?.startsWith('Bearer ') ? header.slice(7) : null;
 }
-export const requireAuth = (request, response, next) => {
-    const token = getBearerToken(request);
-    if (!token)
-        return response.status(401).json({ error: 'Authentication required' });
-    try {
-        const verified = jwt.verify(token, env.JWT_SECRET);
-        if (typeof verified === 'string')
-            return response.status(401).json({ error: 'Invalid token' });
-        const payload = verified;
-        // The website backend's legacy JWTs use `id`; the mobile auth service uses
-        // the standard `sub` claim. Both identify the same UUID in the shared DB.
-        const userId = typeof payload.sub === 'string' ? payload.sub : payload.id;
-        if (typeof userId !== 'string')
-            return response.status(401).json({ error: 'Invalid token' });
-        const sessionId = typeof payload.sid === 'string' ? payload.sid : undefined;
-        const platform = payload.platform === 'app' || payload.platform === 'website' ? payload.platform : undefined;
-        if (sessionId && !platform)
-            return response.status(401).json({ error: 'Invalid token' });
-        const continueRequest = async () => {
-            if (sessionId) {
-                const session = await query('SELECT id FROM user_sessions WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()', [sessionId, userId]);
-                if (!session.rowCount)
-                    return response.status(401).json({ error: 'Session expired or revoked' });
-            }
-            request.user = { id: userId, email: typeof payload.email === 'string' ? payload.email : null, name: '', phone: null, platform, sessionId };
-            return next();
-        };
-        void continueRequest().catch(next);
-        return;
-    }
-    catch {
-        return response.status(401).json({ error: 'Invalid or expired token' });
-    }
-};
-export const optionalAuth = (request, _response, next) => {
-    const token = getBearerToken(request);
-    if (!token)
-        return next();
-    try {
-        const verified = jwt.verify(token, env.JWT_SECRET);
-        if (typeof verified === 'string')
-            return next();
-        const payload = verified;
-        const userId = typeof payload.sub === 'string' ? payload.sub : payload.id;
-        if (typeof userId === 'string') {
-            const sessionId = typeof payload.sid === 'string' ? payload.sid : undefined;
-            const platform = payload.platform === 'app' || payload.platform === 'website' ? payload.platform : undefined;
-            const continueRequest = async () => {
-                if (sessionId) {
-                    const session = await query('SELECT id FROM user_sessions WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()', [sessionId, userId]);
-                    if (!session.rowCount)
-                        return next();
-                }
-                request.user = { id: userId, email: typeof payload.email === 'string' ? payload.email : null, name: '', phone: null, platform, sessionId };
-                return next();
-            };
-            void continueRequest().catch(next);
-            return;
+export function inactiveAccount(status) {
+    return status === 'pending'
+        ? { code: 'ACCOUNT_PENDING', error: 'Verify your email before signing in.' }
+        : { code: 'ACCOUNT_DISABLED', error: 'This account is unavailable. Contact support.' };
+}
+function authenticate(mode) {
+    return async (request, response, next) => {
+        const token = getBearerToken(request);
+        const unauthorized = (error) => mode === 'optional' ? next() : response.status(401).json({ error });
+        delete request.user;
+        delete request.account;
+        if (!token)
+            return unauthorized('Authentication required');
+        let payload;
+        try {
+            payload = jwt.verify(token, env.JWT_SECRET);
         }
-    }
-    catch {
-        // Anonymous context is safer than trusting an invalid token.
-    }
-    return next();
-};
+        catch {
+            return unauthorized('Invalid or expired token');
+        }
+        if (typeof payload !== 'object' || !payload)
+            return unauthorized('Invalid token');
+        const id = payload.sub ?? payload.id;
+        const sessionId = payload.sid;
+        const platform = payload.platform === 'app' || payload.platform === 'website' ? payload.platform : undefined;
+        if (typeof id !== 'string' || !id ||
+            (sessionId !== undefined && (!platform || typeof sessionId !== 'string' || !sessionId))) {
+            return unauthorized('Invalid token');
+        }
+        try {
+            const result = await query(`SELECT id, email, name, phone, first_name, last_name, email_verified, phone_verified, account_status
+         FROM users WHERE id = $1
+         ${sessionId ? `AND EXISTS (
+           SELECT 1 FROM user_sessions s WHERE s.user_id = users.id AND s.id = $2
+           AND s.revoked_at IS NULL AND s.expires_at > now()
+         )` : ''}`, sessionId ? [id, sessionId] : [id]);
+            const account = result.rows[0];
+            if (!account)
+                return unauthorized('Account or session unavailable');
+            if (account.account_status !== 'active' && mode !== 'logout') {
+                return mode === 'optional' ? next() : response.status(403).json(inactiveAccount(account.account_status));
+            }
+            request.account = account;
+            request.user = { id, email: account.email, name: account.name, phone: account.phone, platform, sessionId };
+            return next();
+        }
+        catch (error) {
+            return next(error);
+        }
+    };
+}
+export const requireAuth = authenticate('required');
+export const optionalAuth = authenticate('optional');
+// Still validate the token and session, but allow inactive owners to revoke it.
+export const requireLogoutIdentity = authenticate('logout');

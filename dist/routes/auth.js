@@ -1,8 +1,9 @@
+import { issueVerification, consumeVerification } from '../emailVerification.js';
 import { Router } from 'express';
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { createAccessToken, createSession, hashOpaqueToken, hashPassword, refreshSessionTtlMs, refreshTokenSecret, requireAuth, verifyPassword } from '../auth.js';
-import { normalizePhone, sendSmsOtp, sendVerificationEmail, verifyGoogleIdToken } from '../authProviders.js';
+import { inactiveAccount, requireLogoutIdentity, createAccessToken, createSession, hashOpaqueToken, hashPassword, refreshSessionTtlMs, refreshTokenSecret, requireAuth, verifyPassword } from '../auth.js';
+import { normalizePhone, sendSmsOtp, verificationPage, verifyGoogleIdToken } from '../authProviders.js';
 import { env } from '../config.js';
 import { pool, query } from '../db.js';
 import { verifyFirebasePhoneToken } from '../firebaseAdmin.js';
@@ -61,14 +62,6 @@ function parseName(firstName, lastName, name) {
     const last = lastName?.trim() || parts.join(' ') || null;
     return { firstName: first, lastName: last, name: [first, last].filter(Boolean).join(' ') };
 }
-async function storeAndSendEmailVerification(user, clientPlatform) {
-    if (!user.email)
-        return;
-    const token = randomBytes(32).toString('base64url');
-    await query('UPDATE email_verifications SET consumed_at = now() WHERE user_id = $1 AND consumed_at IS NULL', [user.id]);
-    await query("INSERT INTO email_verifications (user_id, platform, token_hash, expires_at) VALUES ($1, $2, $3, now() + interval '30 minutes')", [user.id, clientPlatform, hashOpaqueToken(token)]);
-    await sendVerificationEmail(user.email, user.first_name, token);
-}
 function providerUnavailable(error, provider) {
     return error instanceof Error && error.message === `${provider}_PROVIDER_NOT_CONFIGURED`;
 }
@@ -103,10 +96,10 @@ const register = async (request, response, next) => {
        VALUES ($1, $2, $3, $4, $5, $6, false, false, 'pending', $7)
        RETURNING id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status`, [names.name, names.firstName, names.lastName, parsed.data.email, phone, await hashPassword(parsed.data.password), clientPlatform]);
         try {
-            await storeAndSendEmailVerification(created.rows[0], clientPlatform);
+            await issueVerification(created.rows[0].id, clientPlatform);
         }
         catch (error) {
-            console.error('[Signup] verification step failed:', error);
+            console.warn('Signup verification unavailable');
             if (providerUnavailable(error, 'EMAIL'))
                 return response.status(503).json({ error: 'Email verification is not configured. Contact support.' });
             return response.status(502).json({ error: 'The verification email could not be sent. Request another email shortly.' });
@@ -115,29 +108,6 @@ const register = async (request, response, next) => {
     }
     catch (error) {
         if (error?.code === '23505') {
-            // An earlier attempt may have saved the account but failed to send the email.
-            // If that account is still unverified, refresh its password and resend the link.
-            // The email owner must still click the link, so this cannot hijack the account.
-            try {
-                const pending = (await query(`SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status
-           FROM users WHERE lower(email) = $1 AND account_status = 'pending' AND email_verified = false AND google_id IS NULL`, [parsed.data.email])).rows[0];
-                if (pending && rateAllowed(`signup-resend:${parsed.data.email}`, 3, 600_000)) {
-                    await query('UPDATE users SET name = $1, first_name = $2, last_name = $3, password_hash = $4, updated_at = now() WHERE id = $5', [names.name, names.firstName, names.lastName, await hashPassword(parsed.data.password), pending.id]);
-                    try {
-                        await storeAndSendEmailVerification({ ...pending, first_name: names.firstName }, clientPlatform);
-                    }
-                    catch (sendError) {
-                        console.error('[Signup] verification resend failed:', sendError);
-                        if (providerUnavailable(sendError, 'EMAIL'))
-                            return response.status(503).json({ error: 'Email verification is not configured. Contact support.' });
-                        return response.status(502).json({ error: 'The verification email could not be sent. Request another email shortly.' });
-                    }
-                    return response.status(202).json({ success: true, verificationRequired: true, platform: clientPlatform, message: 'Check your email to verify your LemonTrip account.' });
-                }
-            }
-            catch (resendError) {
-                return next(resendError);
-            }
             return response.status(202).json({ success: true, verificationRequired: true, platform: clientPlatform, message: 'If an account can be created, verification instructions will be sent.' });
         }
         return next(error);
@@ -161,11 +131,14 @@ router.post('/login', async (request, response, next) => {
         if (!user || !user.password_hash || !(await verifyPassword(parsed.data.password, user.password_hash)))
             return response.status(401).json({ error: 'Invalid email or password.' });
         if (user.account_status === 'disabled')
-            return response.status(403).json({ error: 'This account is unavailable. Contact support.' });
+            return response.status(403).json(inactiveAccount(user.account_status));
         if (user.account_status === 'pending')
             return response.status(403).json({ error: 'Verify your email before signing in.', code: 'EMAIL_NOT_VERIFIED' });
         await query('UPDATE users SET platform = $1, updated_at = now() WHERE id = $2', [clientPlatform, user.id]);
-        return response.json(responseWithSession(response, user, clientPlatform, await createSession(user, clientPlatform, request)));
+        const session = await createSession(user, clientPlatform, request);
+        if (!session)
+            return response.status(401).json({ error: 'Account no longer available.' });
+        return response.json(responseWithSession(response, user, clientPlatform, session));
     }
     catch (error) {
         return next(error);
@@ -289,7 +262,10 @@ router.post('/otp/verify', async (request, response, next) => {
             user.phone_verified = true;
         }
         await client.query('COMMIT');
-        return response.json(responseWithSession(response, user, clientPlatform, await createSession(user, clientPlatform, request)));
+        const session = await createSession(user, clientPlatform, request);
+        if (!session)
+            return response.status(401).json({ error: 'Account no longer available.' });
+        return response.json(responseWithSession(response, user, clientPlatform, session));
     }
     catch (error) {
         await client.query('ROLLBACK');
@@ -302,52 +278,75 @@ router.post('/otp/verify', async (request, response, next) => {
     }
 });
 const verifyEmail = async (request, response, next) => {
-    const token = typeof request.query.token === 'string' ? request.query.token : request.body?.token;
+    const token = request.body?.token;
     if (typeof token !== 'string' || token.length < 32 || token.length > 200)
         return response.status(400).json({ error: 'Invalid or expired verification link.' });
     try {
-        const result = await query(`WITH consumed AS (
-         UPDATE email_verifications SET consumed_at = now() WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > now() RETURNING user_id
-       )
-       UPDATE users SET email_verified = true, account_status = 'active', updated_at = now() FROM consumed
-       WHERE users.id = consumed.user_id
-       RETURNING users.id, users.email, users.name, users.first_name, users.last_name, users.phone, users.password_hash, users.email_verified, users.phone_verified, users.account_status`, [hashOpaqueToken(token)]);
-        if (!result.rowCount)
+        const user = await consumeVerification(token);
+        if (!user)
             return response.status(400).json({ error: 'Invalid or expired verification link.' });
-        return response.json({ success: true, user: publicUser(result.rows[0]), message: 'Email verified. You can now sign in.' });
+        return response.json({ success: true, user: publicUser(user), message: 'Email verified. You can now sign in.' });
     }
     catch (error) {
         return next(error);
     }
 };
 router.post('/email/verify', verifyEmail);
-router.get('/email/verify', verifyEmail);
-router.post('/email/send', async (request, response, next) => {
-    const parsed = z.object({ email: emailSchema, platform: platformSchema }).safeParse(request.body);
-    if (!parsed.success)
-        return response.status(400).json({ error: 'Invalid email address.' });
-    const clientPlatform = platform(parsed.data.platform);
-    if (!clientPlatform)
-        return response.status(400).json({ error: 'Platform must be app or website.' });
+// Old messages carried the secret in the query. Transfer it in the browser
+// without reflecting it in HTML or a Location header, even for link scanners.
+router.get('/email/verify', (_request, response) => {
+    response.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex' });
+    let destination;
+    try {
+        destination = verificationPage();
+    }
+    catch {
+        return response.status(503).type('html').send('<title>LemonTrip</title><h1>LemonTrip</h1><p>Email verification is temporarily unavailable. Please try again later.</p>');
+    }
+    const nonce = randomBytes(18).toString('base64');
+    response.set('Content-Security-Policy', `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`);
+    return response.type('html').send(`<!doctype html><html lang="en"><head>
+    <meta name="viewport" content="width=device-width,initial-scale=1"><title>LemonTrip | Verify email</title>
+    </head><body><p>Opening LemonTrip email verification…</p>
+    <noscript>Enable JavaScript and reopen the email to confirm your address.</noscript>
+    <script nonce="${nonce}">
+      const target = new URL(${JSON.stringify(destination.href)});
+      const token = new URLSearchParams(location.search).get('token');
+      history.replaceState(null, '', location.pathname);
+      if (token && /^[A-Za-z0-9_-]{43}$/.test(token)) target.hash = token;
+      location.replace(target.href);
+    </script></body></html>`);
+});
+router.post('/email/resend', requireAuth, async (request, response) => {
+    try {
+        const status = await issueVerification(request.user.id, request.user.platform ?? 'app');
+        if (status === 'limited')
+            return response.status(429).json({ error: 'Wait a minute between requests. Maximum three per hour.' });
+        return response.json({ sent: status === 'sent' });
+    }
+    catch {
+        return response.status(503).json({ error: 'Email delivery failed. Try again in a minute.' });
+    }
+});
+// Pending accounts have no session yet. Require proof of the signup password.
+router.post('/email/send', async (request, response) => {
     if (!rateAllowed(`email-send:${request.ip}`, 5, 3_600_000))
         return response.status(429).json({ error: 'Too many verification requests. Try again later.' });
+    const parsed = z.object({ email: emailSchema, password: z.string().min(1).max(256), platform: platformSchema }).safeParse(request.body);
+    if (!parsed.success)
+        return response.status(400).json({ error: 'Enter your email and password.' });
     try {
-        const found = await query('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE lower(email) = $1', [parsed.data.email]);
-        if (found.rows[0] && !found.rows[0].email_verified) {
-            try {
-                await storeAndSendEmailVerification(found.rows[0], clientPlatform);
-            }
-            catch (error) {
-                console.error('[Email resend] failed:', error);
-                if (providerUnavailable(error, 'EMAIL'))
-                    return response.status(503).json({ error: 'Email verification is temporarily unavailable.' });
-                return response.status(502).json({ error: 'The verification email could not be sent. Try again later.' });
-            }
+        const { rows } = await query("SELECT id, password_hash FROM users WHERE lower(email)=$1 AND account_status='pending' AND NOT email_verified", [parsed.data.email]);
+        const pending = rows[0];
+        if (pending?.password_hash && await verifyPassword(parsed.data.password, pending.password_hash)) {
+            const status = await issueVerification(pending.id, platform(parsed.data.platform) ?? 'app');
+            if (status === 'limited')
+                return response.status(429).json({ error: 'Wait a minute between requests. Maximum three per hour.' });
         }
         return response.json({ success: true, message: 'If the account needs verification, an email will be sent.' });
     }
-    catch (error) {
-        return next(error);
+    catch {
+        return response.status(503).json({ error: 'Email delivery failed. Try again in a minute.' });
     }
 });
 router.post('/google', async (request, response, next) => {
@@ -363,8 +362,13 @@ router.post('/google', async (request, response, next) => {
         const identity = await verifyGoogleIdToken(parsed.data.idToken);
         // Google login requires a previously linked Google identity. Email equality
         // alone never authorizes login or links a password account to Google.
-        let user = (await query('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE google_id = $1 LIMIT 1', [identity.providerUserId])).rows[0];
-        const emailOwner = (await query('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE lower(email) = $1 LIMIT 1', [identity.email])).rows[0];
+        // Independent lookups: run them together instead of one after the other.
+        const [byGoogleId, byEmail] = await Promise.all([
+            query('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE google_id = $1 LIMIT 1', [identity.providerUserId]),
+            query('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE lower(email) = $1 LIMIT 1', [identity.email]),
+        ]);
+        let user = byGoogleId.rows[0];
+        const emailOwner = byEmail.rows[0];
         if (parsed.data.mode === 'signup') {
             if (user || emailOwner) {
                 return response.status(409).json({
@@ -396,9 +400,12 @@ router.post('/google', async (request, response, next) => {
             }
         }
         if (user.account_status !== 'active')
-            return response.status(403).json({ error: 'This account is unavailable. Verify your email or contact support.' });
+            return response.status(403).json(inactiveAccount(user.account_status));
         await query('UPDATE users SET platform = $1, updated_at = now() WHERE id = $2', [clientPlatform, user.id]);
-        return response.json(responseWithSession(response, user, clientPlatform, await createSession(user, clientPlatform, request)));
+        const session = await createSession(user, clientPlatform, request);
+        if (!session)
+            return response.status(401).json({ error: 'Account no longer available.' });
+        return response.json(responseWithSession(response, user, clientPlatform, session));
     }
     catch (error) {
         if (error instanceof Error && error.message === 'GOOGLE_PROVIDER_NOT_CONFIGURED')
@@ -427,21 +434,26 @@ router.post('/refresh', async (request, response, next) => {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
-        const found = await client.query(`SELECT sessions.id, sessions.user_id, sessions.platform, sessions.expires_at, users.account_status
+        const found = await client.query(`SELECT sessions.id AS session_id, sessions.platform, sessions.expires_at, users.account_status,
+              users.id, users.email, users.phone, users.name, users.first_name, users.last_name, users.email_verified, users.phone_verified
        FROM user_sessions sessions JOIN users ON users.id = sessions.user_id
-       WHERE sessions.refresh_token_hash = $1 AND sessions.revoked_at IS NULL FOR UPDATE OF sessions`, [hashOpaqueToken(presentedToken)]);
+       WHERE sessions.refresh_token_hash = $1 AND sessions.revoked_at IS NULL FOR UPDATE OF sessions, users`, [hashOpaqueToken(presentedToken)]);
         const session = found.rows[0];
-        if (!session || new Date(session.expires_at).getTime() <= Date.now() || session.account_status !== 'active' || (parsed.data.platform && parsed.data.platform !== session.platform)) {
+        if (!session || new Date(session.expires_at).getTime() <= Date.now() || (parsed.data.platform && parsed.data.platform !== session.platform)) {
             await client.query('ROLLBACK');
             return response.status(401).json({ error: 'Refresh token is invalid, expired, or revoked.' });
         }
+        if (session.account_status !== 'active') {
+            await client.query('ROLLBACK');
+            // Native clients discard rejected refresh credentials on HTTP 401.
+            return response.status(401).json(inactiveAccount(session.account_status));
+        }
         const refreshToken = randomBytes(48).toString('base64url');
-        await client.query("UPDATE user_sessions SET refresh_token_hash = $1, last_used_at = now(), expires_at = now() + $2 * interval '1 millisecond' WHERE id = $3", [hashOpaqueToken(refreshToken), refreshSessionTtlMs, session.id]);
-        const user = await client.query('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE id = $1', [session.user_id]);
+        await client.query("UPDATE user_sessions SET refresh_token_hash = $1, last_used_at = now(), expires_at = now() + $2 * interval '1 millisecond' WHERE id = $3", [hashOpaqueToken(refreshToken), refreshSessionTtlMs, session.session_id]);
         await client.query('COMMIT');
         if (session.platform === 'website')
             setRefreshCookie(response, refreshToken);
-        return response.json({ user: publicUser(user.rows[0]), platform: session.platform, accessToken: createAccessToken(session.user_id, session.id, session.platform), ...(session.platform === 'app' ? { refreshToken } : {}), expiresIn: 900 });
+        return response.json({ user: publicUser(session), platform: session.platform, accessToken: createAccessToken(session.id, session.session_id, session.platform), ...(session.platform === 'app' ? { refreshToken } : {}), expiresIn: 900 });
     }
     catch (error) {
         await client.query('ROLLBACK');
@@ -451,7 +463,7 @@ router.post('/refresh', async (request, response, next) => {
         client.release();
     }
 });
-router.post('/logout', requireAuth, async (request, response, next) => {
+router.post('/logout', requireLogoutIdentity, async (request, response, next) => {
     try {
         if (request.user?.sessionId)
             await query('UPDATE user_sessions SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL', [request.user.sessionId, request.user.id]);
@@ -463,7 +475,7 @@ router.post('/logout', requireAuth, async (request, response, next) => {
         return next(error);
     }
 });
-router.post('/logout-all', requireAuth, async (request, response, next) => {
+router.post('/logout-all', requireLogoutIdentity, async (request, response, next) => {
     try {
         await query('UPDATE user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [request.user?.id]);
         if (request.user?.platform === 'website')
@@ -474,17 +486,8 @@ router.post('/logout-all', requireAuth, async (request, response, next) => {
         return next(error);
     }
 });
-router.get('/me', requireAuth, async (request, response, next) => {
-    try {
-        const result = await query('SELECT id, email, name, first_name, last_name, phone, password_hash, email_verified, phone_verified, account_status FROM users WHERE id = $1', [request.user?.id]);
-        const user = result.rows[0];
-        if (!user)
-            return response.status(401).json({ error: 'User account not found.' });
-        return response.json({ user: publicUser(user), platform: request.user?.platform ?? 'app' });
-    }
-    catch (error) {
-        return next(error);
-    }
+router.get('/me', requireAuth, (request, response) => {
+    return response.json({ user: publicUser(request.account), platform: request.user?.platform ?? 'app' });
 });
 // 2) Paste this route just above: // Called by the app BEFORE a Firebase SMS is sent, so a login for an unknown number
 // (or a signup for a number that already has an account) fails without sending an OTP.
@@ -538,7 +541,9 @@ router.post('/firebase/phone', async (request, response, next) => {
         const found = await query(`SELECT ${cols} FROM users WHERE regexp_replace(phone, '\\D', '', 'g') = regexp_replace($1, '\\D', '', 'g') LIMIT 1`, [phone]);
         let user = found.rows[0];
         if (parsed.data.purpose === 'login') {
-            if (!user || user.account_status !== 'active')
+            if (user && user.account_status !== 'active')
+                return response.status(403).json(inactiveAccount(user.account_status));
+            if (!user)
                 return response.status(404).json({ error: 'No account found for this number. Create an account first.', code: 'PHONE_ACCOUNT_NOT_FOUND' });
             await query('UPDATE users SET phone_verified = true, platform = $1, updated_at = now() WHERE id = $2', [clientPlatform, user.id]);
             user.phone_verified = true;
@@ -550,7 +555,10 @@ router.post('/firebase/phone', async (request, response, next) => {
             user = (await query(`INSERT INTO users (name, first_name, last_name, email, phone, password_hash, email_verified, phone_verified, account_status, platform)
          VALUES ($1, $2, $3, $4, $5, NULL, false, true, 'active', $6) RETURNING ${cols}`, [names.name, names.firstName, names.lastName, parsed.data.email ?? null, phone, clientPlatform])).rows[0];
         }
-        return response.json(responseWithSession(response, user, clientPlatform, await createSession(user, clientPlatform, request)));
+        const session = await createSession(user, clientPlatform, request);
+        if (!session)
+            return response.status(401).json({ error: 'Account no longer available.' });
+        return response.json(responseWithSession(response, user, clientPlatform, session));
     }
     catch (error) {
         if (error?.message === 'FIREBASE_PROVIDER_NOT_CONFIGURED')

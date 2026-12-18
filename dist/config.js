@@ -28,9 +28,15 @@ const envSchema = z.object({
     EMAIL_PROVIDER: z.enum(['resend']).optional(),
     EMAIL_API_KEY: z.string().optional(),
     EMAIL_FROM: z.string().optional(),
+    FRONTEND_URL: z.string().optional(),
     PUBLIC_API_URL: z.string().url().default('http://localhost:4000'),
     DEFAULT_PHONE_REGION: z.string().length(2).default('IN'),
     GROQ_API_KEY: groqApiKeySchema,
     GROQ_MODEL: z.string().default('qwen/qwen3.8-27b'),
+    AWS_REGION: z.string().default('ap-south-1'),
+    AWS_ACCESS_KEY_ID: z.string().optional(),
+    AWS_SECRET_ACCESS_KEY: z.string().optional(),
+    AWS_SESSION_TOKEN: z.string().optional(),
+    VISA_S3_BUCKET: z.string().optional(),
 });
 export const env = envSchema.parse(process.env);

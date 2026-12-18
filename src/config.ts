@@ -33,6 +33,7 @@ const envSchema = z.object({
   EMAIL_PROVIDER: z.enum(['resend']).optional(),
   EMAIL_API_KEY: z.string().optional(),
   EMAIL_FROM: z.string().optional(),
+  FRONTEND_URL: z.string().optional(),
   PUBLIC_API_URL: z.string().url().default('http://localhost:4000'),
   DEFAULT_PHONE_REGION: z.string().length(2).default('IN'),
   GROQ_API_KEY: groqApiKeySchema,

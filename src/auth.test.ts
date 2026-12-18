@@ -6,7 +6,7 @@ import { PGlite } from '@electric-sql/pglite';
 import nock from 'nock';
 import { app } from './app.js';
 import { createAccessToken, hashOpaqueToken, hashPassword, verifyPassword } from './auth.js';
-import { normalizePhone } from './authProviders.js';
+import { normalizePhone, verificationPage } from './authProviders.js';
 import { env } from './config.js';
 import { pool } from './db.js';
 import { readFile } from 'node:fs/promises';
@@ -15,6 +15,7 @@ let server: ReturnType<typeof app.listen>;
 let baseUrl = '';
 let database: PGlite;
 let verificationToken = '';
+const verificationEmails: string[] = [];
 let resetToken = '';
 let sentOtp = '';
 let originalFetch: typeof fetch;
@@ -103,7 +104,7 @@ before(async () => {
   realPool.connect = async () => ({ query: run, release: () => undefined });
 
   Object.assign(env, {
-    EMAIL_PROVIDER: 'resend', EMAIL_API_KEY: 'test-email-key', EMAIL_FROM: 'LemonTrip <test@example.com>',
+    FRONTEND_URL: 'https://example.test', EMAIL_PROVIDER: 'resend', EMAIL_API_KEY: 'test-email-key', EMAIL_FROM: 'LemonTrip <test@example.com>',
     OTP_PROVIDER: 'twilio', TWILIO_ACCOUNT_SID: 'ACtest', TWILIO_AUTH_TOKEN: 'test-twilio-token', OTP_SENDER: '+14155550100',
     GOOGLE_CLIENT_ID: 'test-google-client', GOOGLE_CLIENT_IDS: '',
   });
@@ -111,9 +112,15 @@ before(async () => {
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.startsWith('https://api.resend.com/emails')) {
-      const body = JSON.parse(String(init?.body)) as { html: string };
-      const match = body.html.match(/email\/verify\?token=([^&"]+)/);
-      if (match) verificationToken = decodeURIComponent(match[1]);
+      const body = JSON.parse(String(init?.body)) as { html: string; subject: string };
+      const match = body.html.match(/verify-email#([^&"]+)/);
+      if (match) {
+        verificationToken = decodeURIComponent(match[1]);
+        assert.equal(body.subject, 'Verify your LemonTrip email');
+        assert.ok(body.html.includes(`href="https://example.test/verify-email#${verificationToken}"`));
+        assert.ok(body.html.includes('30 minutes') && body.html.includes('background:#103d30'));
+        verificationEmails.push(body.html.replace(verificationToken, '[secret]'));
+      }
       const resetLink = body.html.match(/href="([^"]*\/app\/reset-password[^\"]*)"/);
       if (resetLink) resetToken = new URL(resetLink[1].replace(/&amp;/g, '&')).searchParams.get('token') ?? '';
       return new Response('{}', { status: 200 });
@@ -264,12 +271,51 @@ test('email signup stays pending until its single-use verification link is redee
   });
   assert.equal(blockedLogin.status, 403);
 
-  const verified = await fetch(`${baseUrl}/api/auth/email/verify?token=${encodeURIComponent(verificationToken)}`);
+  const endpoint = `${baseUrl}/api/auth/email/verify`;
+  const legacy = await fetch(endpoint + '?token=' + encodeURIComponent(verificationToken));
+  assert.equal(legacy.status, 200);
+  assert.match(legacy.headers.get('content-type') ?? '', /text\/html/);
+  assert.equal(legacy.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(legacy.headers.get('cache-control'), 'no-store');
+  const html = await legacy.text();
+  assert.ok(!html.includes(verificationToken));
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script);
+  let target = '';
+  new Function('location', 'history', script)(
+    { search: '?token=' + verificationToken, pathname: '/api/auth/email/verify', replace: (to: string) => { target = to; } },
+    { replaceState: () => {} },
+  );
+  assert.ok(target === 'https://example.test/verify-email#' + verificationToken);
+  const post = (path: string, token?: string) => fetch(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
+  });
+  assert.equal((await post(endpoint + '?token=' + verificationToken)).status, 400);
+  const snapshot = () => database.query<{
+    id: string; account_status: string; email_verified: boolean; phone_verified: boolean; consumed_at: Date | null;
+  }>(
+    'SELECT u.id, u.account_status, u.email_verified, u.phone_verified, v.consumed_at FROM users u JOIN email_verifications v ON u.id=v.user_id WHERE v.token_hash=$1',
+    [hashOpaqueToken(verificationToken)],
+  );
+  const before = (await snapshot()).rows[0];
+  assert.equal(before.account_status, 'pending');
+  assert.equal(before.email_verified, false);
+  assert.equal(before.consumed_at, null);
+  await database.query("UPDATE users SET account_status='disabled' WHERE id=$1", [before.id]);
+  assert.equal((await post(endpoint, verificationToken)).status, 400);
+  assert.equal((await snapshot()).rows[0].consumed_at, null);
+  await database.query("UPDATE users SET account_status='pending' WHERE id=$1", [before.id]);
+  const verified = await post(endpoint, verificationToken);
   assert.equal(verified.status, 200);
   const verifiedPayload = await verified.json() as { user: Record<string, unknown> };
   assert.equal(verifiedPayload.user.emailVerified, true);
   assert.equal('password_hash' in verifiedPayload.user, false);
-  assert.equal((await fetch(`${baseUrl}/api/auth/email/verify?token=${encodeURIComponent(verificationToken)}`)).status, 400);
+  const after = (await snapshot()).rows[0];
+  assert.equal(after.id, before.id);
+  assert.equal(after.phone_verified, before.phone_verified);
+  assert.equal(after.account_status, 'active');
+  assert.ok(after.consumed_at);
+  assert.equal((await post(endpoint, verificationToken)).status, 400);
 
   const duplicateSignup = await fetch(`${baseUrl}/api/auth/signup`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -401,10 +447,10 @@ test('expired email verification tokens cannot activate accounts', async () => {
   const user = await database.query<{ id: string }>(
     "INSERT INTO users (name, first_name, email, password_hash, account_status) VALUES ('Expired User', 'Expired', 'expired@example.com', 'hash', 'pending') RETURNING id",
   );
-  const tokenHash = hashOpaqueToken('e'.repeat(48));
+  const tokenHash = hashOpaqueToken('e'.repeat(43));
   await database.query("INSERT INTO email_verifications (user_id, platform, token_hash, expires_at) VALUES ($1, 'website', $2, now() - interval '1 second')", [user.rows[0].id, tokenHash]);
   const response = await fetch(`${baseUrl}/api/auth/email/verify`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'e'.repeat(48) }),
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'e'.repeat(43) }),
   });
   assert.equal(response.status, 400);
   const row = await database.query<{ account_status: string; email_verified: boolean }>('SELECT account_status, email_verified FROM users WHERE id = $1', [user.rows[0].id]);
@@ -457,6 +503,13 @@ test('Google login with mode=login never creates an account; signup creates it w
     body: JSON.stringify({ idToken: token, platform: 'app', mode: 'login' }),
   });
   assert.equal(allowed.status, 200);
+  await database.query("UPDATE users SET account_status='disabled' WHERE email=$1", ['login-only@example.com']);
+  const blocked = await fetch(`${baseUrl}/api/auth/google`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idToken: token, platform: 'app', mode: 'login' }),
+  });
+  assert.equal(blocked.status, 403);
+  assert.equal((await blocked.json() as { code: string }).code, 'ACCOUNT_DISABLED');
 });
 
 test('Google signup and repeat login share one user without linking password accounts by email', async () => {
@@ -534,6 +587,17 @@ test('app email signup, verification, login and password reset work together', a
   resetToken = '';
   assert.equal((await post('signup', { name: 'App Reset Traveler', email, password: oldPassword })).status, 202);
   assert.ok(verificationToken);
+  const signupTemplate = verificationEmails.at(-1);
+  const initial = verificationToken;
+  assert.equal((await post('signup', { name: 'Duplicate', email, password: newPassword })).status, 202);
+  assert.equal((await post('email/send', { email, password: oldPassword })).status, 429);
+  await database.query("UPDATE email_verifications SET created_at=now()-interval '2 minutes' WHERE token_hash=$1", [hashOpaqueToken(initial)]);
+  assert.equal((await post('email/send', { email, password: newPassword })).status, 200);
+  assert.ok(verificationToken === initial);
+  assert.equal((await post('email/send', { email, password: oldPassword })).status, 200);
+  assert.ok(verificationToken !== initial);
+  assert.equal(verificationEmails.at(-1), signupTemplate);
+  assert.equal((await post('email/verify', { token: initial })).status, 400);
   assert.equal((await post('login', { email, password: oldPassword })).status, 403);
   assert.equal((await post('email/verify', { token: verificationToken })).status, 200);
   const login = await post('login', { email, password: oldPassword });
@@ -549,4 +613,193 @@ test('app email signup, verification, login and password reset work together', a
   assert.equal(updatedLogin.status, 200);
   assert.equal(updatedLogin.body.user.id, login.body.user.id);
   assert.equal((await post('reset-password', { token: resetToken, newPassword: oldPassword })).status, 400);
+});
+
+
+test('account changes gate legacy and session tokens, password login and refresh but allow logout', async () => {
+  const email = 'status@example.test';
+  const password = 'test-only-password';
+  const { rows: [user] } = await database.query<{ id: string }>(
+    "INSERT INTO users(name,first_name,email,password_hash,account_status) VALUES ('Status','Status',$1,$2,'active') RETURNING id",
+    [email, await hashPassword(password)],
+  );
+  const post = (route: string, data: object, token = '') => fetch(baseUrl + '/api/auth/' + route, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: token && `Bearer ${token}` },
+    body: JSON.stringify({ platform: 'app', ...data }),
+  });
+  const me = (token: string) => fetch(baseUrl + '/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+  const legacy = jwt.sign({ id: user.id }, env.JWT_SECRET, { expiresIn: '1h' });
+  const login = await post('login', { email, password });
+  assert.equal(login.status, 200);
+  const session = await login.json() as { accessToken: string; refreshToken: string };
+  assert.equal((await me(session.accessToken)).status, 200);
+  for (const status of ['pending', 'disabled']) {
+    await database.query('UPDATE users SET account_status=$1 WHERE id=$2', [status, user.id]);
+    const refresh = await post('refresh', { refreshToken: session.refreshToken });
+    assert.equal(refresh.status, 401);
+    assert.equal((await refresh.json() as { code: string }).code, 'ACCOUNT_' + status.toUpperCase());
+    for (const response of [await me(legacy), await me(session.accessToken)]) {
+      assert.equal(response.status, 403);
+      assert.equal((await response.json() as { code: string }).code, 'ACCOUNT_' + status.toUpperCase());
+    }
+    const denied = await post('login', { email, password });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json() as { code: string }).code, status === 'pending' ? 'EMAIL_NOT_VERIFIED' : 'ACCOUNT_DISABLED');
+  }
+  assert.equal((await post('logout', {}, session.accessToken)).status, 204);
+  assert.equal((await me(session.accessToken)).status, 401);
+  await database.query('DELETE FROM users WHERE id=$1', [user.id]);
+  assert.equal((await me(legacy)).status, 401);
+});
+
+test('verification links allow local development and restrict production to the website', () => {
+  const original = process.env.NODE_ENV;
+  const origin = env.FRONTEND_URL;
+  try {
+    process.env.NODE_ENV = 'development';
+    env.FRONTEND_URL = 'http://localhost:3000';
+    assert.equal(verificationPage().href, 'http://localhost:3000/verify-email');
+    process.env.NODE_ENV = 'production';
+    for (const invalid of ['http://localhost:3000', 'https://localhost', 'https://example.test', 'http://lemontrip.in', 'https://lemontrip.in.evil.test']) {
+      env.FRONTEND_URL = invalid;
+      assert.throws(verificationPage, /EMAIL_PROVIDER_NOT_CONFIGURED/);
+    }
+    env.FRONTEND_URL = 'https://lemontrip.in';
+    assert.equal(verificationPage().href, 'https://lemontrip.in/verify-email');
+  } finally {
+    env.FRONTEND_URL = origin;
+    if (original === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = original;
+  }
+});
+
+
+// Production starts from tracked dist files. Catch a stale sender or GET handler.
+test('compiled app sends frontend fragments and serves a non-consuming legacy page', async (t) => {
+  const runtime = (name: string) => import(new URL(`../dist/${name}.js`, import.meta.url).href);
+  const { env: builtEnv } = await runtime('config');
+  Object.assign(builtEnv, { FRONTEND_URL: 'https://example.test', EMAIL_PROVIDER: 'resend', EMAIL_API_KEY: 'mock-only', EMAIL_FROM: 'test@example.test' });
+  const { pool: builtPool } = await runtime('db');
+  const lookup = t.mock.method(builtPool, 'query', () => { throw new Error('GET must not query the database'); });
+  const { app: builtApp } = await runtime('app');
+  const { sendVerificationEmail } = await runtime('authProviders');
+  const fixture = 'f'.repeat(43);
+  await sendVerificationEmail('test@example.test', fixture);
+  assert.ok(verificationToken === fixture);
+  const listener = builtApp.listen(0);
+  t.after(() => listener.close());
+  await new Promise<void>(resolve => listener.once('listening', resolve));
+  const result = await fetch(`http://127.0.0.1:${listener.address().port}/api/auth/email/verify?token=${fixture}`);
+  assert.equal(result.status, 200);
+  assert.match(result.headers.get('content-type') ?? '', /text\/html/);
+  assert.ok(!(await result.text()).includes(fixture));
+  assert.equal(lookup.mock.callCount(), 0);
+});
+
+// Set WEB_BACKEND_DIR to run the two real routers against this same isolated database.
+test('web registration, rotation and app profile share one account', { skip: !process.env.WEB_BACKEND_DIR }, async (t) => {
+  const { pathToFileURL } = await import('node:url');
+  const { resolve } = await import('node:path');
+  const web = (file: string) => import(pathToFileURL(resolve(process.env.WEB_BACKEND_DIR!, 'src', file)).href);
+  process.env.FRONTEND_URL = 'https://example.test';
+  process.env.RESEND_API_KEY = 'mock-only';
+  const { env: webEnv } = await web('config/env.js');
+  const previousSecret = webEnv.jwtSecret;
+  webEnv.jwtSecret = env.JWT_SECRET;
+  t.after(() => { webEnv.jwtSecret = previousSecret; });
+  const { pool: webPool } = await web('config/db.js');
+  t.mock.method(webPool, 'query', realPool.query);
+  t.mock.method(webPool, 'connect', realPool.connect);
+  const { default: website } = await web('app.js');
+  const listener = website.listen(0);
+  t.after(() => listener.close());
+  await new Promise<void>(resolve => listener.once('listening', resolve));
+  const url = `http://127.0.0.1:${listener.address().port}/api/v1/auth`;
+  const post = (path: string, body: object, bearer = '') => fetch(url + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: bearer && `Bearer ${bearer}` },
+    body: JSON.stringify(body),
+  });
+  const credentials = { name: 'Test User', email: 'shared@example.test', password: 'test-password-123' };
+  verificationToken = '';
+  await t.test('pending app registration needs confirmation before website login', async () => {
+    const pending = { ...credentials, email: 'pending-cross@example.test', platform: 'app' };
+    const signup = await fetch(baseUrl + '/api/auth/signup', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(pending),
+    });
+    assert.equal(signup.status, 202);
+    const denied = await post('/login', pending);
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json() as { error: { code: string } }).error.code, 'ACCOUNT_PENDING');
+    const get = await fetch(url + '/email/verify?token=' + verificationToken, { redirect: 'manual' });
+    assert.equal(get.status, 303);
+    assert.ok(!get.headers.get('location')?.includes(verificationToken));
+    const verify = () => post('/email/verify', { token: verificationToken });
+    assert.deepEqual((await Promise.all([verify(), verify()])).map(r => r.status).sort(), [200, 400]);
+    assert.equal((await post('/login', pending)).status, 200);
+  });
+  verificationToken = '';
+  const appTemplate = verificationEmails.at(-1);
+  const registration = await post('/register', credentials);
+  assert.equal(verificationEmails.at(-1), appTemplate);
+  assert.equal(registration.status, 201);
+  const { data } = await registration.json() as any;
+  assert.equal(data.verificationSent, true);
+  assert.equal(data.user.emailVerified, false);
+  assert.ok(verificationToken);
+  assert.ok(!JSON.stringify(data).includes(verificationToken));
+  const first = verificationToken;
+  const stored = await database.query('SELECT platform,token_hash FROM email_verifications WHERE user_id=$1', [data.user.id]);
+  assert.deepEqual(stored.rows, [{ platform: 'website', token_hash: hashOpaqueToken(first) }]);
+  assert.equal((await post('/register', credentials)).status, 409);
+  assert.equal((await post('/email/send', {})).status, 401);
+  assert.equal((await post('/email/send', {}, data.token)).status, 429);
+  await database.query("UPDATE email_verifications SET created_at=now()-interval '2 minutes' WHERE user_id=$1", [data.user.id]);
+  assert.equal((await post('/email/send', {}, data.token)).status, 200);
+  assert.ok(first !== verificationToken);
+  assert.equal((await post('/email/verify', { token: first })).status, 400);
+  assert.equal((await post('/email/verify', { token: 'x'.repeat(43) })).status, 400);
+  const login = await fetch(baseUrl + '/api/auth/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...credentials, platform: 'app' }),
+  });
+  const session = await login.json() as any;
+  assert.equal(session.user.id, data.user.id);
+  assert.equal(session.user.emailVerified, false);
+  const appResend = () => fetch(baseUrl + '/api/auth/email/resend', { method: 'POST', headers: { Authorization: `Bearer ${session.accessToken}` } });
+  assert.equal((await appResend()).status, 429);
+  const age = () => database.query("UPDATE email_verifications SET created_at=now()-interval '2 minutes' WHERE user_id=$1", [data.user.id]);
+  await age();
+  assert.equal((await appResend()).status, 200);
+  await age();
+  assert.equal((await post('/email/send', {}, data.token)).status, 429);
+  const redeem = () => post('/email/verify', { token: verificationToken });
+  assert.deepEqual((await Promise.all([redeem(), redeem()])).map(r => r.status).sort(), [200, 400]);
+  const profile = async (path: string, token: string) => (await fetch(path, { headers: { Authorization: `Bearer ${token}` } })).json() as any;
+  assert.equal((await profile(url + '/me', data.token)).data.user.emailVerified, true);
+  assert.equal((await profile(baseUrl + '/api/auth/me', session.accessToken)).user.emailVerified, true);
+  assert.equal((await database.query('SELECT id FROM users WHERE email=$1', [credentials.email])).rows.length, 1);
+
+  await t.test('website enforces revocation, status and deletion on existing tokens', async () => {
+    const webMe = (token: string) => fetch(url + '/me', { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal((await webMe(session.accessToken)).status, 200);
+    const logout = await fetch(baseUrl + '/api/auth/logout', {
+      method: 'POST', headers: { Authorization: `Bearer ${session.accessToken}` },
+    });
+    assert.equal(logout.status, 204);
+    assert.equal((await webMe(session.accessToken)).status, 401);
+    await database.query("UPDATE users SET account_status='disabled' WHERE id=$1", [data.user.id]);
+    assert.equal((await webMe(data.token)).status, 403);
+    assert.equal((await post('/login', credentials)).status, 403);
+    await database.query('DELETE FROM users WHERE id=$1', [data.user.id]);
+    assert.equal((await webMe(data.token)).status, 401);
+  });
+
+  t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+    String(input).startsWith('https://api.resend.com/') ? new Response('{}', { status: 503 }) : originalFetch(input, init));
+  const failed = await post('/register', { ...credentials, email: 'failure@example.test' });
+  assert.equal(failed.status, 201);
+  const result = await failed.json() as any;
+  assert.ok(result.data.token);
+  assert.equal(result.data.verificationSent, false);
+  assert.equal(result.data.user.emailVerified, false);
 });

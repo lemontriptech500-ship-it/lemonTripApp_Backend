@@ -32,80 +32,41 @@ export async function sendSmsOtp(phone: string, code: string) {
 }
 
 
-export async function sendVerificationEmail(
-  email: string,
-  firstName: string,
-  token: string
-) {
-  console.log('[Email Verification] Starting:', {
-    provider: env.EMAIL_PROVIDER,
-    apiKeyConfigured: Boolean(env.EMAIL_API_KEY),
-    senderConfigured: Boolean(env.EMAIL_FROM),
-    publicUrlConfigured: Boolean(env.PUBLIC_API_URL),
-  });
-
-  if (
-    env.EMAIL_PROVIDER !== 'resend' ||
-    !env.EMAIL_API_KEY ||
-    !env.EMAIL_FROM ||
-    !env.PUBLIC_API_URL
-  ) {
-    throw new Error('EMAIL_PROVIDER_NOT_CONFIGURED');
-  }
-
-  const verificationUrl =
-    `${env.PUBLIC_API_URL.replace(/\/$/, '')}` +
-    `/api/auth/email/verify?token=${encodeURIComponent(token)}`;
-
-  const safeName = firstName.replace(/[<>"'&]/g, '');
-
-  let result: Response;
-
+export function verificationPage() {
+  let origin
   try {
-    result = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.EMAIL_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: env.EMAIL_FROM,
-        to: [email],
-        subject: 'Verify your LemonTrip email',
-        html: `
-          <p>Hello ${safeName},</p>
-          <p>Verify your email to activate your LemonTrip account:</p>
-          <p><a href="${verificationUrl}">Verify email</a></p>
-          <p>This link expires in 30 minutes and can only be used once.</p>
-        `,
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
-  } catch (error) {
-    console.error('[Email Verification] Request failed:', error);
-    throw new Error('EMAIL_PROVIDER_SEND_FAILED');
+    origin = new URL(env.FRONTEND_URL ?? '')
+  } catch {
+    throw new Error('EMAIL_PROVIDER_NOT_CONFIGURED')
   }
-
-  if (!result.ok) {
-    const details = await result.text();
-
-    console.error('[Email Verification] Resend rejected request:', {
-      status: result.status,
-      details,
-    });
-
-    throw new Error('EMAIL_PROVIDER_SEND_FAILED');
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)
+  const production = process.env.NODE_ENV === 'production'
+  const trusted = ['lemontrip.in', 'www.lemontrip.in'].includes(origin.hostname)
+  if (origin.username || origin.password || origin.search || origin.hash || origin.pathname !== '/' ||
+      (production && (!trusted || origin.port)) ||
+      (origin.protocol !== 'https:' && !(local && !production && origin.protocol === 'http:'))) {
+    throw new Error('EMAIL_PROVIDER_NOT_CONFIGURED')
   }
-
-  const data = await result.json() as { id?: string };
-
-  console.log('[Email Verification] Resend accepted request:', {
-    emailId: data.id,
-  });
-
-  return data;
+  return new URL('/verify-email', origin)
 }
 
+export async function sendVerificationEmail(email: string, token: string) {
+  if (env.EMAIL_PROVIDER !== 'resend' || !env.EMAIL_API_KEY || !env.EMAIL_FROM) throw new Error('EMAIL_PROVIDER_NOT_CONFIGURED')
+  const link = verificationPage()
+  link.hash = token
+  const html = `<div style="font-family:Arial,sans-serif;color:#103d30;max-width:520px;margin:auto;padding:24px">
+    <strong>LemonTrip</strong><h2>Confirm your email address</h2>
+    <p>Confirm this address for your LemonTrip account. Your link expires in 30 minutes and works once.</p>
+    <p><a style="display:inline-block;background:#103d30;color:white;padding:12px 20px;border-radius:8px" href="${link.href}">Verify email</a></p>
+    <p>If you didn’t request this, ignore this email.</p></div>`
+  const result = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    signal: AbortSignal.timeout(10000),
+    headers: { Authorization: `Bearer ${env.EMAIL_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: env.EMAIL_FROM, to: [email], subject: 'Verify your LemonTrip email', html }),
+  })
+  if (!result.ok) throw new Error('EMAIL_PROVIDER_SEND_FAILED')
+}
 
 export async function verifyGoogleIdToken(idToken: string) {
   const audiences = [env.GOOGLE_CLIENT_ID, ...(env.GOOGLE_CLIENT_IDS ?? '').split(',')]

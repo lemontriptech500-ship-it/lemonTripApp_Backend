@@ -59,6 +59,11 @@ app.use((_request, response) => {
 });
 
 app.use((error: unknown, _request: express.Request, response: express.Response, _next: express.NextFunction) => {
+  // Body parser exceptions may include the entire verification request body.
+  if (/^\/api\/auth\/email\/verify\/?$/i.test(_request.path)) {
+    const malformed = error instanceof SyntaxError;
+    return response.status(malformed ? 400 : 500).json({ error: malformed ? 'Invalid verification request.' : 'Verification temporarily unavailable.' });
+  }
   console.error(error);
   response.status(500).json({ error: 'Internal server error' });
 });
